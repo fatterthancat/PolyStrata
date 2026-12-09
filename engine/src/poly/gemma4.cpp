@@ -4,6 +4,7 @@
 #include "runtime.hpp"
 #include "strata/poly/kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/quant/fp16.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -658,6 +659,88 @@ void Gemma4::store(const float* x, const Block& B, int64_t pos, int n, bool valu
     const int at = (int) (pos % ring_), head = std::min(n, ring_ - at);
     store_f16(x, cache, width, at, head, st_);
     if (head < n) store_f16(x + (size_t) head * width, cache, width, 0, n - head, st_);
+}
+
+const Gemma4::Block& Gemma4::state_block(int layer, int64_t position) const {
+    if (drafts() || next_ || recording_)
+        throw std::invalid_argument("state editing requires an idle single-card target without a drafter");
+    if (layer < 0 || static_cast<size_t>(layer) >= blocks_.size() ||
+        position < 0 || position >= pos())
+        throw std::invalid_argument("invalid state row address");
+    const Block& block = blocks_[static_cast<size_t>(layer)];
+    if (block.swa && pos() - position > window_)
+        throw std::invalid_argument("state row is outside the attention window");
+    return block;
+}
+
+std::vector<float> Gemma4::StateRow::decoded() const {
+    std::vector<float> out(codes.empty() ? halves.size() : codes.size());
+    for (size_t i = 0; i < out.size(); ++i) {
+        const float h = strata::quant::fp16_to_fp32(halves[codes.empty() ? i : i / kQ8_0Values]);
+        out[i] = codes.empty() ? h : h * codes[i];
+    }
+    return out;
+}
+
+Gemma4::StateRow Gemma4::state_snapshot(int layer, int64_t position, bool value) {
+    const Block& b = state_block(layer, position);
+    const auto at = static_cast<size_t>(b.swa ? position % ring_ : position);
+    const size_t width = static_cast<size_t>(b.n_kv) * b.dim;
+    const bool encoded = int8() && (!value || !int8k());
+    StateRow row{layer, position, value, {}, {}};
+    ck(cudaStreamSynchronize(cs(st_)), "state snapshot sync");
+    if (encoded) {
+        const auto src = cache_int8(b, value);
+        const size_t scales = width / kQ8_0Values;
+        row.codes.resize(width);
+        row.halves.resize(scales);
+        ck(cudaMemcpy(row.codes.data(), src.code + at * width, width,
+                      cudaMemcpyDeviceToHost), "state snapshot codes");
+        ck(cudaMemcpy(row.halves.data(), src.delta + at * scales, scales * sizeof(uint16_t),
+                      cudaMemcpyDeviceToHost), "state snapshot scales");
+    } else {
+        row.halves.resize(width);
+        ck(cudaMemcpy(row.halves.data(), (value ? b.vals : b.keys) + at * width,
+                      width * sizeof(uint16_t), cudaMemcpyDeviceToHost), "state snapshot halves");
+    }
+    return row;
+}
+
+void Gemma4::state_restore(const StateRow& row) {
+    const Block& b = state_block(row.layer, row.position);
+    const auto at = static_cast<size_t>(b.swa ? row.position % ring_ : row.position);
+    const size_t width = static_cast<size_t>(b.n_kv) * b.dim;
+    const bool encoded = int8() && (!row.value || !int8k());
+    const size_t scales = width / kQ8_0Values;
+    if (row.codes.size() != (encoded ? width : 0) || row.halves.size() != (encoded ? scales : width))
+        throw std::invalid_argument("state row format mismatch");
+    ck(cudaStreamSynchronize(cs(st_)), "state restore sync");
+    if (encoded) {
+        ck(cudaMemcpy((row.value ? b.v_code : b.k_code) + at * width, row.codes.data(),
+                      width, cudaMemcpyHostToDevice), "state restore codes");
+        ck(cudaMemcpy((row.value ? b.v_delta : b.k_delta) + at * scales, row.halves.data(),
+                      scales * sizeof(uint16_t), cudaMemcpyHostToDevice), "state restore scales");
+    } else {
+        ck(cudaMemcpy((row.value ? b.vals : b.keys) + at * width, row.halves.data(),
+                      width * sizeof(uint16_t), cudaMemcpyHostToDevice), "state restore halves");
+    }
+}
+
+void Gemma4::state_set(const StateRow& base, const std::vector<float>& delta, float alpha) {
+    const Block& b = state_block(base.layer, base.position);
+    auto values = base.decoded();
+    if (values.size() != delta.size() || !std::isfinite(alpha) || std::abs(alpha) > 4)
+        throw std::invalid_argument("state coefficient or row size is invalid");
+    if (alpha == 0) return state_restore(base);
+    for (size_t i = 0; i < values.size(); ++i) {
+        values[i] += alpha * delta[i];
+        if (!std::isfinite(values[i]) || std::abs(values[i]) > 65504.f)
+            throw std::invalid_argument("state value is outside finite fp16 range");
+    }
+    ck(cudaMemcpyAsync(q_, values.data(), values.size() * sizeof(float), cudaMemcpyHostToDevice, cs(st_)),
+       "state upload");
+    store(q_, b, base.position, 1, base.value);
+    ck(cudaStreamSynchronize(cs(st_)), "state write sync");
 }
 
 // A picture's rows see each other in the window layers (llama.cpp reads a picture without the causal mask there,

@@ -7,6 +7,7 @@
 // STOP and QUIT in, and RESUME, PP, T, DONE and ERR out.
 #include "conversations.hpp"
 #include "engine.hpp"
+#include "gemma4.hpp"
 #include "sampler.hpp"
 #include "guesses.hpp"
 #include "strata/core/conversation_file.hpp"
@@ -32,6 +33,8 @@
 #include <iostream>
 #include <mutex>
 #include <random>
+#include <sstream>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -2548,6 +2551,140 @@ void on_terminate() {
     std::abort();
 }
 
+// A bounded, process-local protocol for experiments. It never joins the shared serve cache.
+static int run_state_shell(strata::poly::Engine& engine) {
+    auto* gemma = dynamic_cast<strata::poly::Gemma4*>(&engine);
+    if (!gemma || engine.drafts() || engine.sequences() != 1)
+        throw std::invalid_argument("state shell requires a single Gemma sequence without a draft model");
+    using Row = strata::poly::Gemma4::StateRow;
+    std::unordered_map<std::string, Row> rows;
+    std::unordered_map<std::string, std::vector<float>> directions;
+    std::vector<float> reference;
+    std::optional<Row> active;
+    std::vector<std::vector<int32_t>> history;
+    bool logits_ready = false;
+    auto read_address = [](std::istream& line, int& layer, int64_t& pos, bool& value) {
+        char side = 0;
+        if (!(line >> layer >> pos >> side) || (side != 'k' && side != 'v'))
+            throw std::invalid_argument("expected layer, position, and k or v");
+        value = side == 'v';
+    };
+    auto release = [&]() {
+        if (active) {
+            gemma->state_restore(*active);
+            active.reset();
+        }
+    };
+    std::printf("STATE_READY %d\n", engine.kv_format());
+    std::fflush(stdout);
+    for (std::string text; std::getline(std::cin, text);) {
+        auto begun = std::chrono::steady_clock::now();
+        try {
+            if (text.size() > 262144) throw std::invalid_argument("state command too long");
+            std::istringstream input(text);
+            std::string op, name;
+            input >> op;
+            if (op == "quit") return 0;
+            if (op == "append") {
+                std::string csv;
+                std::vector<int32_t> ids;
+                if (!(input >> csv) || !parse_ids(csv.c_str(), ids) || ids.empty() ||
+                    static_cast<int64_t>(ids.size()) + engine.pos() > engine.max_context() ||
+                    ids.size() > static_cast<size_t>(engine.max_rows()) ||
+                    std::any_of(ids.begin(), ids.end(),
+                                [&](int32_t token) { return token < 0 || token >= engine.n_vocab(); }))
+                    throw std::invalid_argument("invalid token chunk");
+                engine.eval(ids.data(), static_cast<int>(ids.size()), true);
+                history.push_back(std::move(ids));
+                logits_ready = true;
+            } else if (op == "clear") {
+                active.reset();
+                engine.reset();
+                history.clear();
+                logits_ready = false;
+            } else if (op == "state.snapshot") {
+                int layer; int64_t pos; bool value;
+                if (!(input >> name) || rows.size() >= 64)
+                    throw std::invalid_argument("invalid snapshot or limit reached");
+                read_address(input, layer, pos, value);
+                rows.insert_or_assign(name, gemma->state_snapshot(layer, pos, value));
+            } else if (op == "state.learn") {
+                std::string base, target;
+                if (!(input >> name >> base >> target) || directions.size() >= 64)
+                    throw std::invalid_argument("expected direction, baseline and donor snapshots");
+                const auto& left = rows.at(base);
+                const auto& right = rows.at(target);
+                auto delta = left.decoded();
+                const auto other = right.decoded();
+                if (left.layer != right.layer || left.position != right.position ||
+                    left.value != right.value || delta.size() != other.size())
+                    throw std::invalid_argument("unaligned snapshots");
+                for (size_t i = 0; i < delta.size(); ++i) delta[i] = other[i] - delta[i];
+                directions.insert_or_assign(name, std::move(delta));
+            } else if (op == "state.define") {
+                if (!(input >> name) || directions.size() >= 64)
+                    throw std::invalid_argument("invalid direction or limit reached");
+                std::vector<float> delta;
+                for (float value; input >> value;) {
+                    if (!std::isfinite(value) || delta.size() >= 65536)
+                        throw std::invalid_argument("invalid direction values");
+                    delta.push_back(value);
+                }
+                if (!input.eof() || delta.empty()) throw std::invalid_argument("invalid direction values");
+                directions.insert_or_assign(name, std::move(delta));
+            } else if (op == "state.set") {
+                int layer; int64_t pos; bool value; float alpha;
+                if (!(input >> name)) throw std::invalid_argument("expected a direction");
+                read_address(input, layer, pos, value);
+                if (!(input >> alpha)) throw std::invalid_argument("expected a coefficient");
+                const auto& delta = directions.at(name);
+                release();
+                auto base = gemma->state_snapshot(layer, pos, value);
+                gemma->state_set(base, delta, alpha);
+                if (alpha != 0) active = std::move(base);
+            } else if (op == "state.release") {
+                release();
+            } else if (op == "state.reset") {
+                active.reset();
+                engine.reset();
+                for (const auto& ids : history)
+                    engine.eval(ids.data(), static_cast<int>(ids.size()), true);
+            } else if (op == "state.reference") {
+                if (!logits_ready) throw std::invalid_argument("append tokens before recording logits");
+                reference.assign(engine.logits(), engine.logits() + engine.n_vocab());
+            } else if (op == "state.compare") {
+                if (!logits_ready || reference.empty())
+                    throw std::invalid_argument("missing reference or current logits");
+                const float* current = engine.logits();
+                float maximum = 0;
+                for (size_t i = 0; i < reference.size(); ++i)
+                    maximum = std::max(maximum, std::abs(reference[i] - current[i]));
+                std::printf("STATE_COMPARE %.9g\n", maximum);
+            } else if (op != "state.inspect") {
+                throw std::invalid_argument("unknown state command");
+            }
+            int top = -1;
+            uint64_t hash = 14695981039346656037ull;
+            if (logits_ready) {
+                const auto* logits = engine.logits();
+                top = static_cast<int>(std::max_element(logits, logits + engine.n_vocab()) - logits);
+                const auto* bytes = reinterpret_cast<const unsigned char*>(logits);
+                for (size_t i = 0; i < static_cast<size_t>(engine.n_vocab()) * sizeof(float); ++i)
+                    hash = (hash ^ bytes[i]) * 1099511628211ull;
+            }
+            const double wall = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - begun).count();
+            std::printf("STATE_OK %lld %d %016llx %.3f %d\n",
+                        static_cast<long long>(engine.pos()), top,
+                        static_cast<unsigned long long>(hash), wall, !!active);
+        } catch (const std::exception& e) {
+            std::printf("STATE_ERR %s\n", e.what());
+        }
+        std::fflush(stdout);
+    }
+    return 0;
+}
+
 int main(int argc, char** argv) {
     std::set_terminate(on_terminate);
     no_power_throttling();
@@ -2576,7 +2713,7 @@ int main(int argc, char** argv) {
     Options o;
     CacheFlags cache;
     Sampling s;
-    bool want_serve = false;
+    bool want_serve = false, want_state_shell = false;
     long long max_new = 32;
     int top_probs = 0, lookup = 3, image_pad = -1, check = 0;
     bool stagger = false;   // --check-stagger
@@ -2595,6 +2732,7 @@ int main(int argc, char** argv) {
         if (a == "--model") o.model = val();
         else if (a == "--shard") o.shards.push_back(val());
         else if (a == "--serve") want_serve = true;
+        else if (a == "--state-shell") want_state_shell = true;
 #if defined(STRATA_GPU_METAL)
         else if (a == "--metal-optimize") o.metal_optimize = true;
         else if (a == "--no-metal-optimize") o.metal_optimize = false;
@@ -2765,14 +2903,14 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
-    if (o.model.empty() || (!want_serve && ids.empty()) || max_new < 1) {
+    if (o.model.empty() || (!want_serve && !want_state_shell && ids.empty()) || max_new < 1) {
         if (argc <= 1) {
             usage();
             return 2;
         }
         if (o.model.empty()) {
             std::fprintf(stderr, "strata-poly: missing --model FILE.gguf (run with --help for usage)\n");
-        } else if (!want_serve && ids.empty()) {
+        } else if (!want_serve && !want_state_shell && ids.empty()) {
             std::fprintf(stderr, "strata-poly: pass --serve or --tokens ID,ID,... (run with --help for usage)\n");
         } else {
             std::fprintf(stderr, "strata-poly: --max-new must be at least 1\n");
@@ -2828,6 +2966,7 @@ int main(int argc, char** argv) {
         const Clock::time_point t0 = Clock::now();
         loaded = Engine::open(o);
         Engine& engine = *loaded;
+        if (want_state_shell) return run_state_shell(engine);
         std::fprintf(stderr, "strata-poly: loaded in %.1f s; %d of %d routed experts in VRAM (%.1f GiB), %d CPU threads\n",
                      ms_since(t0) / 1000.0, engine.cached_experts(), engine.total_experts(), engine.cached_gib(),
                      engine.threads());

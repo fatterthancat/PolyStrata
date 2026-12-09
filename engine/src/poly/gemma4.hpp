@@ -22,6 +22,18 @@ public:
     size_t card_row_bytes() const override;
     void save_card_rows(int64_t first, int64_t n, uint8_t* dst) override;
     void load_card_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) override;
+    // Experimental, single-stream API. Raw halves/codes are retained for exact release.
+    struct StateRow {
+        int layer;
+        int64_t position;
+        bool value;
+        std::vector<uint16_t> halves;
+        std::vector<int8_t> codes;
+        std::vector<float> decoded() const;
+    };
+    StateRow state_snapshot(int layer, int64_t position, bool value);
+    void state_restore(const StateRow& row);
+    void state_set(const StateRow& base, const std::vector<float>& delta, float alpha);
     bool sees() const override { return true; }
     int64_t whole(int64_t at, int64_t m) const override;
 
@@ -92,6 +104,7 @@ private:
         Dev attn_norm, wq, wo, q_norm, post_attn, ffn_norm, ffn_gate, ffn_up, ffn_down, post_ffn;
     };
 
+    const Block& state_block(int layer, int64_t position) const;
     void load_draft_shape();
     void attn(Block& B, int64_t pos, int n);
     void attn_rows(Block& B, int n);
