@@ -2932,7 +2932,7 @@ int main(int argc, char** argv) {
     // (Engine::lend_prompt()), and a long read takes them and a wider staging buffer back.  So the split is frozen
     // for the run, and a prompt's experts go to the CPU by no share of the time it took (--cpu-share 0): with them,
     // Qwen3.6 UD-Q3_K_M at 12 GiB wrote 1 to 47 of 64 tokens as alone, poly.10 64 of 64; frozen, 64 of 64.
-    if (check > 0) {
+    if (check > 0 || want_state_shell) {
         o.kv_grow = false;
         o.freeze_experts = true;
         o.cpu_share = 0;
