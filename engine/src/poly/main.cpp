@@ -2634,7 +2634,7 @@ static int run_state_shell(strata::poly::Engine& engine) {
                     throw std::invalid_argument("invalid snapshot or limit reached");
                 read_address(input, layer, pos, value);
                 rows.insert_or_assign(name, gemma->state_snapshot(layer, pos, value));
-            } else if (op == "state.learn") {
+            } else if (op == "state.learn" || op == "state.contrast") {
                 std::string base, target;
                 if (!(input >> name >> base >> target) || directions.size() >= 64)
                     throw std::invalid_argument("expected direction, baseline and donor snapshots");
@@ -2642,7 +2642,7 @@ static int run_state_shell(strata::poly::Engine& engine) {
                 const auto& right = rows.at(target);
                 auto delta = left.decoded();
                 const auto other = right.decoded();
-                if (left.layer != right.layer || left.position != right.position ||
+                if (left.layer != right.layer || (left.position != right.position && !(op == "state.contrast" && left.value && right.value)) ||
                     left.value != right.value || delta.size() != other.size())
                     throw std::invalid_argument("unaligned snapshots");
                 for (size_t i = 0; i < delta.size(); ++i) delta[i] = other[i] - delta[i];
@@ -2658,6 +2658,27 @@ static int run_state_shell(strata::poly::Engine& engine) {
                 }
                 if (!input.eof() || delta.empty()) throw std::invalid_argument("invalid direction values");
                 directions.insert_or_assign(name, std::move(delta));
+            } else if (op == "state.mask") {
+                std::string source;
+                size_t first, last;
+                if (!(input >> name >> source >> first >> last) || directions.size() >= 64)
+                    throw std::invalid_argument("expected direction, source and component range");
+                auto delta = directions.at(source);
+                if (first >= last || last > delta.size())
+                    throw std::invalid_argument("direction component range is invalid");
+                std::fill(delta.begin(), delta.begin() + first, 0.f);
+                std::fill(delta.begin() + last, delta.end(), 0.f);
+                directions.insert_or_assign(name, std::move(delta));
+            } else if (op == "state.score") {
+                if (!logits_ready) throw std::invalid_argument("append tokens before scoring logits");
+                int32_t token;
+                if (!(input >> token) || token < 0 || token >= engine.n_vocab())
+                    throw std::invalid_argument("expected a token ID in the vocabulary");
+                const float* current = latest_logits();
+                const float peak = *std::max_element(current, current + engine.n_vocab());
+                double total = 0;
+                for (int i = 0; i < engine.n_vocab(); ++i) total += std::exp(double(current[i] - peak));
+                std::printf("STATE_LOGP %.9g\n", double(current[token] - peak) - std::log(total));
             } else if (op == "state.direction") {
                 if (!(input >> name)) throw std::invalid_argument("expected direction name");
                 std::printf("STATE_DIRECTION");

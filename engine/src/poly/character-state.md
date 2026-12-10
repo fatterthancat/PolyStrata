@@ -45,3 +45,11 @@ using the new argmax. State changes take effect between commands, so a client
 can turn speculation off when it needs single-token boundaries. The verified
 window can use different matrix arithmetic. Loading MTP may also displace GPU
 experts. Check generation equivalence before using it as a causal control.
+
+For native contrast research, `state.contrast NAME BASE DONOR` allows snapshots
+at different absolute positions only for V rows on the same layer. `state.mask
+NAME SOURCE FIRST LAST` keeps a half-open range of flattened components and
+sets the others to zero. Read the checkpoint's KV head geometry before using
+the range as an attention-head selector. `state.score ID` returns the full-vocabulary
+log probability of a specified next token without processing it. It reads the
+latest forward or accepted speculative state and uses a stable log-sum-exp.
