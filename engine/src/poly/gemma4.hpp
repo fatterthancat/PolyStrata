@@ -33,7 +33,7 @@ public:
     };
     StateRow state_snapshot(int layer, int64_t position, bool value);
     void state_restore(const StateRow& row);
-    void state_set(const StateRow& base, const std::vector<float>& delta, float alpha);
+    void state_set(const StateRow& base, const std::vector<float>& delta, float alpha, bool replace = false);
     bool sees() const override { return true; }
     int64_t whole(int64_t at, int64_t m) const override;
 

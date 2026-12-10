@@ -53,3 +53,10 @@ sets the others to zero. Read the checkpoint's KV head geometry before using
 the range as an attention-head selector. `state.score ID` returns the full-vocabulary
 log probability of a specified next token without processing it. It reads the
 latest forward or accepted speculative state and uses a stable log-sum-exp.
+
+Use `state.replace NAME LAYER POSITION k|v ALPHA` to interpolate between
+the saved row and a synthetic row defined by `state.define`. At weight one
+the stored row comes entirely from the supplied vector. At zero the command
+restores the original bytes. As with patches, release can restore the row but
+does not rewind tokens evaluated while the replacement was active. This
+edits an allocated position and does not add a position to the sequence.

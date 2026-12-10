@@ -726,14 +726,14 @@ void Gemma4::state_restore(const StateRow& row) {
     }
 }
 
-void Gemma4::state_set(const StateRow& base, const std::vector<float>& delta, float alpha) {
+void Gemma4::state_set(const StateRow& base, const std::vector<float>& delta, float alpha, bool replace) {
     const Block& b = state_block(base.layer, base.position);
     auto values = base.decoded();
     if (values.size() != delta.size() || !std::isfinite(alpha) || std::abs(alpha) > 4)
         throw std::invalid_argument("state coefficient or row size is invalid");
     if (alpha == 0) return state_restore(base);
     for (size_t i = 0; i < values.size(); ++i) {
-        values[i] += alpha * delta[i];
+        values[i] = (replace ? (1.f - alpha) * values[i] : values[i]) + alpha * delta[i];
         if (!std::isfinite(values[i]) || std::abs(values[i]) > 65504.f)
             throw std::invalid_argument("state value is outside finite fp16 range");
     }

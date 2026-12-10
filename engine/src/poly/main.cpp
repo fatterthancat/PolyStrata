@@ -2684,7 +2684,7 @@ static int run_state_shell(strata::poly::Engine& engine) {
                 std::printf("STATE_DIRECTION");
                 for (float value : directions.at(name)) std::printf(" %.9g", value);
                 std::printf("\n");
-            } else if (op == "state.set" || op == "state.patch") {
+            } else if (op == "state.set" || op == "state.patch" || op == "state.replace") {
                 int layer; int64_t pos; bool value; float alpha;
                 if (!(input >> name)) throw std::invalid_argument("expected a direction");
                 read_address(input, layer, pos, value);
@@ -2695,12 +2695,12 @@ static int run_state_shell(strata::poly::Engine& engine) {
                     return row.layer == layer && row.position == pos && row.value == value;
                 });
                 if (found != active.end()) {
-                    gemma->state_set(*found, delta, alpha);
+                    gemma->state_set(*found, delta, alpha, op == "state.replace");
                     if (alpha == 0) active.erase(found);
                 } else {
                     if (active.size() >= 16) throw std::invalid_argument("state row limit reached");
                     auto base = gemma->state_snapshot(layer, pos, value);
-                    gemma->state_set(base, delta, alpha);
+                    gemma->state_set(base, delta, alpha, op == "state.replace");
                     if (alpha != 0) active.push_back(std::move(base));
                 }
             } else if (op == "state.release") {
