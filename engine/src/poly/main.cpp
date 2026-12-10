@@ -2714,6 +2714,21 @@ static int run_state_shell(strata::poly::Engine& engine) {
             } else if (op == "state.reference") {
                 if (!logits_ready) throw std::invalid_argument("append tokens before recording logits");
                 reference.assign(latest_logits(), latest_logits() + engine.n_vocab());
+            } else if (op == "state.kl") {
+                if (!logits_ready || reference.empty())
+                    throw std::invalid_argument("missing reference or current logits");
+                const float* current = latest_logits();
+                const double rmax = *std::max_element(reference.begin(), reference.end());
+                const double cmax = *std::max_element(current, current + reference.size());
+                double rz = 0, cz = 0, weighted = 0;
+                for (size_t i = 0; i < reference.size(); ++i) {
+                    const double r = reference[i] - rmax, c = current[i] - cmax;
+                    const double w = std::exp(r);
+                    rz += w;
+                    cz += std::exp(c);
+                    weighted += w * (r - c);
+                }
+                std::printf("STATE_KL %.12g\n", weighted / rz + std::log(cz / rz));
             } else if (op == "state.compare") {
                 if (!logits_ready || reference.empty())
                     throw std::invalid_argument("missing reference or current logits");

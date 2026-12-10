@@ -60,3 +60,7 @@ the stored row comes entirely from the supplied vector. At zero the command
 restores the original bytes. As with patches, release can restore the row but
 does not rewind tokens evaluated while the replacement was active. This
 edits an allocated position and does not add a position to the sequence.
+
+After `state.reference`, `state.kl` returns the full-vocabulary next-token
+KL(reference || current), in nats. Compare matching token prefixes. The
+reference is process-local and survives clear until the next state.reference.
