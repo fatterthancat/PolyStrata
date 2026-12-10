@@ -3,7 +3,7 @@
 Run `strata-poly --model MODEL.gguf --state-shell --kv fp16 --max-context 512 --prompt-batch 64`.
 The shell owns one sequence, reads one command per line, and writes status to stdout.
 It accepts token IDs, so the caller must use the tokenizer and chat template for the
-checkpoint being tested. Logs go to stderr. Draft and recording modes are unsupported.
+checkpoint being tested. Logs go to stderr. Cache writes are allowed between draft windows.
 
 | Command | Operation |
 |---|---|
@@ -30,3 +30,18 @@ token IDs that a caller has already appended.
 
 The checksums are diagnostics for same-process comparisons. The full logit scan
 and synchronous row transfers contribute to the shell timings.
+
+For several control rows, use `state.patch NAME LAYER POSITION k|v ALPHA`.
+The shell retains up to 16 original rows. Repeating a patch at the same address
+uses the original bytes as its base. Setting its coefficient to zero removes that
+patch. `state.set` still clears the other active rows first. Use
+`state.direction NAME` to export the float direction in a `STATE_DIRECTION` reply.
+
+With `--draft-model`, the opt-in `spec ID EOS EOT` command evaluates a pending
+token alongside one MTP proposal. It commits the proposal only if the target
+argmax agrees and the token is not a stop marker. `STATE_SPEC ID ACCEPTED` reports
+which proposal was considered. The caller must emit any accepted token before
+using the new argmax. State changes take effect between commands, so a client
+can turn speculation off when it needs single-token boundaries. The verified
+window can use different matrix arithmetic. Loading MTP may also displace GPU
+experts. Check generation equivalence before using it as a causal control.

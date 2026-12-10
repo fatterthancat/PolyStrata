@@ -662,8 +662,8 @@ void Gemma4::store(const float* x, const Block& B, int64_t pos, int n, bool valu
 }
 
 const Gemma4::Block& Gemma4::state_block(int layer, int64_t position) const {
-    if (drafts() || next_ || recording_)
-        throw std::invalid_argument("state editing requires an idle single-card target without a drafter");
+    if (next_ || recording_)
+        throw std::invalid_argument("state editing requires an idle single-card target");
     if (layer < 0 || static_cast<size_t>(layer) >= blocks_.size() ||
         position < 0 || position >= pos())
         throw std::invalid_argument("invalid state row address");

@@ -2554,13 +2554,16 @@ void on_terminate() {
 // A bounded, process-local protocol for experiments. It never joins the shared serve cache.
 static int run_state_shell(strata::poly::Engine& engine) {
     auto* gemma = dynamic_cast<strata::poly::Gemma4*>(&engine);
-    if (!gemma || engine.drafts() || engine.sequences() != 1)
-        throw std::invalid_argument("state shell requires a single Gemma sequence without a draft model");
+    if (!gemma || engine.sequences() != 1)
+        throw std::invalid_argument("state shell requires a single Gemma sequence");
     using Row = strata::poly::Gemma4::StateRow;
     std::unordered_map<std::string, Row> rows;
     std::unordered_map<std::string, std::vector<float>> directions;
-    std::vector<float> reference;
-    std::optional<Row> active;
+    std::vector<float> reference, verified;
+    auto latest_logits = [&]() -> const float* {
+        return verified.empty() ? engine.logits() : verified.data();
+    };
+    std::vector<Row> active;
     std::vector<std::vector<int32_t>> history;
     bool logits_ready = false;
     auto read_address = [](std::istream& line, int& layer, int64_t& pos, bool& value) {
@@ -2570,10 +2573,8 @@ static int run_state_shell(strata::poly::Engine& engine) {
         value = side == 'v';
     };
     auto release = [&]() {
-        if (active) {
-            gemma->state_restore(*active);
-            active.reset();
-        }
+        for (const auto& row : active) gemma->state_restore(row);
+        active.clear();
     };
     std::printf("STATE_READY %d\n", engine.kv_format());
     std::fflush(stdout);
@@ -2594,11 +2595,36 @@ static int run_state_shell(strata::poly::Engine& engine) {
                     std::any_of(ids.begin(), ids.end(),
                                 [&](int32_t token) { return token < 0 || token >= engine.n_vocab(); }))
                     throw std::invalid_argument("invalid token chunk");
+                verified.clear();
                 engine.eval(ids.data(), static_cast<int>(ids.size()), true);
                 history.push_back(std::move(ids));
                 logits_ready = true;
+            } else if (op == "spec") {
+                int32_t token, eos, eot;
+                if (!(input >> token >> eos >> eot) || token < 0 || token >= engine.n_vocab() ||
+                    !logits_ready || !engine.drafts() || engine.pos() + 2 > engine.max_context())
+                    throw std::invalid_argument("spec requires a valid pending token, stop IDs and draft room");
+                float probability;
+                int32_t proposed = engine.draft(token, 0, &probability);
+                int kept = 1;
+                if (probability <= 0 || proposed < 0 || proposed >= engine.n_vocab()) {
+                    engine.eval(&token, 1, true);
+                    verified.clear();
+                } else {
+                    const int32_t window[] = {token, proposed};
+                    engine.window(window, 2);
+                    const int first = strata::poly::most_likely(engine.logits_of(0), engine.n_vocab());
+                    if (first == proposed && first != eos && first != eot) kept = 2;
+                    const float* logits = engine.logits_of(kept - 1);
+                    verified.assign(logits, logits + engine.n_vocab());
+                    engine.keep(kept);
+                }
+                history.push_back({token});
+                if (kept == 2) history.push_back({proposed});
+                std::printf("STATE_SPEC %d %d\n", proposed, kept - 1);
             } else if (op == "clear") {
-                active.reset();
+                verified.clear();
+                active.clear();
                 engine.reset();
                 history.clear();
                 logits_ready = false;
@@ -2632,30 +2658,45 @@ static int run_state_shell(strata::poly::Engine& engine) {
                 }
                 if (!input.eof() || delta.empty()) throw std::invalid_argument("invalid direction values");
                 directions.insert_or_assign(name, std::move(delta));
-            } else if (op == "state.set") {
+            } else if (op == "state.direction") {
+                if (!(input >> name)) throw std::invalid_argument("expected direction name");
+                std::printf("STATE_DIRECTION");
+                for (float value : directions.at(name)) std::printf(" %.9g", value);
+                std::printf("\n");
+            } else if (op == "state.set" || op == "state.patch") {
                 int layer; int64_t pos; bool value; float alpha;
                 if (!(input >> name)) throw std::invalid_argument("expected a direction");
                 read_address(input, layer, pos, value);
                 if (!(input >> alpha)) throw std::invalid_argument("expected a coefficient");
                 const auto& delta = directions.at(name);
-                release();
-                auto base = gemma->state_snapshot(layer, pos, value);
-                gemma->state_set(base, delta, alpha);
-                if (alpha != 0) active = std::move(base);
+                if (op == "state.set") release();
+                auto found = std::find_if(active.begin(), active.end(), [&](const Row& row) {
+                    return row.layer == layer && row.position == pos && row.value == value;
+                });
+                if (found != active.end()) {
+                    gemma->state_set(*found, delta, alpha);
+                    if (alpha == 0) active.erase(found);
+                } else {
+                    if (active.size() >= 16) throw std::invalid_argument("state row limit reached");
+                    auto base = gemma->state_snapshot(layer, pos, value);
+                    gemma->state_set(base, delta, alpha);
+                    if (alpha != 0) active.push_back(std::move(base));
+                }
             } else if (op == "state.release") {
                 release();
             } else if (op == "state.reset") {
-                active.reset();
+                verified.clear();
+                active.clear();
                 engine.reset();
                 for (const auto& ids : history)
                     engine.eval(ids.data(), static_cast<int>(ids.size()), true);
             } else if (op == "state.reference") {
                 if (!logits_ready) throw std::invalid_argument("append tokens before recording logits");
-                reference.assign(engine.logits(), engine.logits() + engine.n_vocab());
+                reference.assign(latest_logits(), latest_logits() + engine.n_vocab());
             } else if (op == "state.compare") {
                 if (!logits_ready || reference.empty())
                     throw std::invalid_argument("missing reference or current logits");
-                const float* current = engine.logits();
+                const float* current = latest_logits();
                 float maximum = 0;
                 for (size_t i = 0; i < reference.size(); ++i)
                     maximum = std::max(maximum, std::abs(reference[i] - current[i]));
@@ -2666,7 +2707,7 @@ static int run_state_shell(strata::poly::Engine& engine) {
             int top = -1;
             uint64_t hash = 14695981039346656037ull;
             if (logits_ready) {
-                const auto* logits = engine.logits();
+                const auto* logits = latest_logits();
                 top = static_cast<int>(std::max_element(logits, logits + engine.n_vocab()) - logits);
                 const auto* bytes = reinterpret_cast<const unsigned char*>(logits);
                 for (size_t i = 0; i < static_cast<size_t>(engine.n_vocab()) * sizeof(float); ++i)
@@ -2676,7 +2717,7 @@ static int run_state_shell(strata::poly::Engine& engine) {
                 std::chrono::steady_clock::now() - begun).count();
             std::printf("STATE_OK %lld %d %016llx %.3f %d\n",
                         static_cast<long long>(engine.pos()), top,
-                        static_cast<unsigned long long>(hash), wall, !!active);
+                        static_cast<unsigned long long>(hash), wall, !active.empty());
         } catch (const std::exception& e) {
             std::printf("STATE_ERR %s\n", e.what());
         }
